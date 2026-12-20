@@ -1,0 +1,2 @@
+- [Migration Checklist](migration-checklist.md) — checklist for sqlite to mongodb migration
+- [MongoDB Schema Design](mongodb-schema-design.md) — schema design for mongodb
