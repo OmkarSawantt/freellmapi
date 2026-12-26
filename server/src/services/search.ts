@@ -871,14 +871,25 @@ export async function listSearchEngines(): Promise<SearchEngineView[]> {
   startOfMonth.setDate(1);
   startOfMonth.setHours(0, 0, 0, 0);
 
-  const monthRequests = await db.collection('search_requests').aggregate([
-    { $match: { status: 'ok', created_at: { $gte: startOfMonth } } },
-    { $group: { _id: { platform: '$platform', engine_id: '$engine_id' }, n: { $sum: 1 } } }
-  ]).toArray();
+type MonthRequest = {
+  _id: {
+    platform: string;
+    engine_id: string;
+  };
+  n: number;
+};
 
-  const monthCounts = new Map(
-    monthRequests.map(r => [`${r._id.platform}:${r._id.engine_id}`, r.n])
-  );
+const monthRequests = await db.collection('search_requests').aggregate<MonthRequest>([
+  { $match: { status: 'ok', created_at: { $gte: startOfMonth } } },
+  { $group: { _id: { platform: '$platform', engine_id: '$engine_id' }, n: { $sum: 1 } } }
+]).toArray();
+
+const monthCounts = new Map<string, number>(
+  monthRequests.map(r => [
+    `${r._id.platform}:${r._id.engine_id}`,
+    r.n
+  ])
+);
 
   return (await orderedEngines()).map(row => {
     const meta = parseSearchMeta(row.meta_json);
@@ -981,37 +992,50 @@ export async function searchAnalytics(range: SearchAnalyticsRange): Promise<Sear
 
   const names = new Map((await allEngineRows()).map(r => [r.model_id, r.display_name]));
 
-  const byEngineAgg = await db.collection('search_requests').aggregate([
-    { $match: { ...matchFilter, status: 'ok' } },
-    { $group: { _id: '$engine_id', n: { $sum: 1 } } },
-    { $sort: { n: -1, _id: 1 } }
-  ]).toArray();
+ type ByEngineAggRow = {
+  _id: string;
+  n: number;
+};
 
-  const byEngine = byEngineAgg.map(r => ({
-    engineId: r._id as string,
-    displayName: names.get(r._id as string) ?? (r._id as string),
-    count: r.n as number
-  }));
+const byEngineAgg = await db.collection('search_requests').aggregate<ByEngineAggRow>([
+  { $match: { ...matchFilter, status: 'ok' } },
+  { $group: { _id: '$engine_id', n: { $sum: 1 } } },
+  { $sort: { n: -1, _id: 1 } }
+]).toArray();
 
-  const seriesAgg = await db.collection('search_requests').aggregate([
-    { $match: { ...matchFilter, status: 'ok' } },
-    {
-      $group: {
-        _id: {
-          day: { $dateToString: { format: '%Y-%m-%d', date: '$created_at' } },
-          engine_id: '$engine_id'
-        },
-        n: { $sum: 1 }
-      }
-    },
-    { $sort: { '_id.day': 1, '_id.engine_id': 1 } }
-  ]).toArray();
+const byEngine = byEngineAgg.map(r => ({
+  engineId: r._id,
+  displayName: names.get(r._id) ?? r._id,
+  count: r.n
+}));
 
-  const series = seriesAgg.map(r => ({
-    date: r._id.day as string,
-    engineId: r._id.engine_id as string,
-    count: r.n as number
-  }));
+type SeriesAggRow = {
+  _id: {
+    day: string;
+    engine_id: string;
+  };
+  n: number;
+};
+
+const seriesAgg = await db.collection('search_requests').aggregate<SeriesAggRow>([
+  { $match: { ...matchFilter, status: 'ok' } },
+  {
+    $group: {
+      _id: {
+        day: { $dateToString: { format: '%Y-%m-%d', date: '$created_at' } },
+        engine_id: '$engine_id'
+      },
+      n: { $sum: 1 }
+    }
+  },
+  { $sort: { '_id.day': 1, '_id.engine_id': 1 } }
+]).toArray();
+
+const series = seriesAgg.map(r => ({
+  date: r._id.day,
+  engineId: r._id.engine_id,
+  count: r.n
+}));
 
   return {
     total: totals.ok,
