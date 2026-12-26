@@ -23,19 +23,24 @@ const targets: Record<string,Record<string,string>>={
 };
 export const specialistTask=(id:string,platform='ovh')=>Object.hasOwn(targets,platform)&&Object.hasOwn(targets[platform],id)?targets[platform][id]:undefined;
 export interface SpecialistRow { platform: string; modelId: string; task: string; displayName: string; enabled: boolean; quotaLabel?: string }
-export function listSpecialists() {
-  const rows=getDb().prepare("SELECT model_id AS id, platform, modality AS task FROM media_models WHERE modality IN ('translation','summarization') AND enabled=1 ORDER BY model_id").all() as {id:string;platform:string;task:string}[];
+export async function listSpecialists() {
+  const db=getDb();
+  const rows=await db.collection('media_models').find({ modality: { $in: ['translation','summarization'] }, enabled: 1 }).sort({ model_id: 1 }).toArray() as Array<{id:string;platform:string;task:string}>;
   return rows.filter(row=>specialistTask(row.id,row.platform)===row.task);
 }
 // One `requests` row per upstream attempt, like rerank and media (#2269), so
 // translation and summarization traffic shows in the dashboard history and
 // analytics and, for keyed providers, in the key_monthly_usage ledger that
 // /v1/usage and the monthly caps read. Token counts are estimates.
-function logSpecialist(platform:string,modelId:string,task:'translation'|'summarization',keyId:number|null,status:'success'|'error',inputTokens:number,outputTokens:number,latencyMs:number,error:string|null):void {
+async function logSpecialist(platform:string,modelId:string,task:'translation'|'summarization',keyId:number|null,status:'success'|'error',inputTokens:number,outputTokens:number,latencyMs:number,error:string|null):Promise<void> {
   try {
     const client=getClientContext();
-    getDb().prepare(`INSERT INTO requests (platform, model_id, key_id, status, input_tokens, output_tokens, latency_ms, error, request_type, client_ip, client_user_agent, client_agent)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(platform,modelId,keyId,status,inputTokens,outputTokens,latencyMs,error,task,client.ip,client.userAgent,client.agent);
+    await getDb().collection('requests').insertOne({
+      platform, model_id: modelId, key_id: keyId, status: status==='success' ? 'success' : 'error',
+      input_tokens: inputTokens, output_tokens: outputTokens, latency_ms: latencyMs,
+      error, request_type: task, client_ip: client.ip, client_user_agent: client.userAgent, client_agent: client.agent,
+      created_at: new Date()
+    });
     if(status==='success'&&keyId!=null){markKeyHealthyFromRequest(keyId);noteBudgetAlerts(keyId);}
   } catch(e) { console.error('Failed to log specialist request:',e); }
 }
@@ -46,7 +51,7 @@ export async function serveSpecialist(task:'translation'|'summarization',req:Req
   const parsed=(task==='translation'?translate:base).safeParse(req.body);
   if(!parsed.success){res.status(400).json({error:{message:'Provide model, input and, for translation, source_language and target_language.'}});return;}
   const {model,input,stream=false}=parsed.data;
-  const row=listSpecialists().find(r=>r.id===model&&r.task===task&&specialistTask(model,r.platform)===task);
+  const row=(await listSpecialists()).find(r=>r.id===model&&r.task===task&&specialistTask(model,r.platform)===task);
   if(!row){res.status(404).json({error:{message:'No enabled specialist matching this model and task.'}});return;}
   const controller=new AbortController(),abort=()=>{if(!res.writableFinished)controller.abort();};res.on('close',abort);
   const started=Date.now(),inputTokens=roughTokens(input);let keyId:number|null=null,logged=false;

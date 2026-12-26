@@ -15,12 +15,9 @@ export interface UrlTokenRow {
   revokedAt: string | null;
 }
 
-export function listUrlTokens(): UrlTokenRow[] {
-  const rows = getDb().prepare(`
-    SELECT id, label, token_prefix, created_at, last_used_at, revoked_at
-    FROM url_tokens
-    ORDER BY id DESC
-  `).all() as Array<{
+export async function listUrlTokens(): Promise<UrlTokenRow[]> {
+  const db = getDb();
+  const rows = await db.collection('url_tokens').find({}).sort({ id: -1 }).toArray() as Array<{
     id: number;
     label: string;
     token_prefix: string;
@@ -38,25 +35,33 @@ export function listUrlTokens(): UrlTokenRow[] {
   }));
 }
 
-export function mintUrlToken(label: string): UrlTokenRow & { token: string } {
+export async function mintUrlToken(label: string): Promise<UrlTokenRow & { token: string }> {
   const token = `flmurl_${crypto.randomBytes(24).toString('base64url')}`;
   const prefix = `${token.slice(0, 12)}…`;
-  const result = getDb().prepare(`
-    INSERT INTO url_tokens (token_hash, label, token_prefix)
-    VALUES (?, ?, ?)
-  `).run(hashToken(token), label.trim(), prefix);
-  const row = listUrlTokens().find(entry => entry.id === Number(result.lastInsertRowid))!;
+  const db = getDb();
+  await db.collection('url_tokens').insertOne({
+    token_hash: hashToken(token),
+    label: label.trim(),
+    token_prefix: prefix,
+    created_at: new Date().toISOString(),
+    last_used_at: null,
+    revoked_at: null,
+  });
+  const rows = await listUrlTokens();
+  const row = rows.find(entry => entry.tokenPrefix === prefix)!;
   return { ...row, token };
 }
 
-export function revokeUrlToken(id: number): boolean {
-  return getDb().prepare(`
-    UPDATE url_tokens SET revoked_at = datetime('now')
-    WHERE id = ? AND revoked_at IS NULL
-  `).run(id).changes > 0;
+export async function revokeUrlToken(id: number): Promise<boolean> {
+  const db = getDb();
+  const result = await db.collection('url_tokens').updateOne(
+    { id, revoked_at: null },
+    { $set: { revoked_at: new Date().toISOString() } }
+  );
+  return result.matchedCount > 0;
 }
 
-export function validateUrlToken(token: string): boolean {
+export async function validateUrlToken(token: string): Promise<boolean> {
   if (!token || timingSafeStringEqual(token, getUnifiedApiKey())) {
     if (token) {
       console.warn('[URL tokens] Rejected a raw unified API key in a tokenized URL');
@@ -64,13 +69,12 @@ export function validateUrlToken(token: string): boolean {
     return false;
   }
   const hash = hashToken(token);
-  const row = getDb().prepare(`
-    SELECT id FROM url_tokens
-    WHERE token_hash = ? AND revoked_at IS NULL
-  `).get(hash) as { id: number } | undefined;
+  const db = getDb();
+  const row = await db.collection('url_tokens').findOne({ token_hash: hash, revoked_at: null }) as { id: number } | null;
   if (!row) return false;
-  getDb().prepare(
-    "UPDATE url_tokens SET last_used_at = datetime('now') WHERE id = ?",
-  ).run(row.id);
+  await db.collection('url_tokens').updateOne(
+    { id: row.id },
+    { $set: { last_used_at: new Date().toISOString() } }
+  );
   return true;
 }

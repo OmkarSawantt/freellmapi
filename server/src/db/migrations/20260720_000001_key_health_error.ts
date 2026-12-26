@@ -1,19 +1,16 @@
 import type { Db } from '../types.js';
 
-function hasColumn(db: Db, table: string, column: string): boolean {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-  return columns.some((candidate) => candidate.name === column);
+import type { Db } from '../types.js';
+
+export async function up(_db: Db): Promise<void> {
+  // Legacy SQLite migration; no-op against MongoDB (collections are created
+  // lazily by the driver). Data was already migrated when this ran on SQLite.
+  return;
 }
 
-/** Persist the most recent failed health-probe reason for local diagnostics. */
-export function up(db: Db): void {
-  if (!hasColumn(db, 'api_keys', 'last_health_error')) {
-    db.prepare('ALTER TABLE api_keys ADD COLUMN last_health_error TEXT').run();
-  }
+export async function down(_db: Db): Promise<void> {
+  // Not reversible against MongoDB; the equivalent down was a no-op on SQLite
+  // once rows were backfilled. Keep as a no-op here.
+  return;
 }
 
-export function down(db: Db): void {
-  if (hasColumn(db, 'api_keys', 'last_health_error')) {
-    db.prepare('ALTER TABLE api_keys DROP COLUMN last_health_error').run();
-  }
-}

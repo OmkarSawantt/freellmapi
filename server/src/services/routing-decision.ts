@@ -54,9 +54,9 @@ export interface DecisionRoutingSettings {
   minProbability: number;
 }
 
-export function getDecisionRoutingSettings(): DecisionRoutingSettings {
-  const model = getSetting(DECISION_MODEL_KEY)?.trim() || 'auto';
-  const raw = getSetting(MIN_PROBABILITY_KEY);
+export async function getDecisionRoutingSettings(): Promise<DecisionRoutingSettings> {
+  const model = (await getSetting(DECISION_MODEL_KEY))?.trim() || 'auto';
+  const raw = await getSetting(MIN_PROBABILITY_KEY);
   const n = raw === undefined || raw.trim() === '' ? NaN : Number(raw);
   return { model, minProbability: Number.isFinite(n) && n >= 0 && n <= 1 ? n : DEFAULT_MIN_PROBABILITY };
 }
@@ -175,7 +175,7 @@ export async function chooseRoutingPreset(messages: readonly ChatMessage[], sign
   const state = decisionStateFor(messages);
   if (!state) return { strategy: 'balanced', source: 'unavailable' };
 
-  const settings = getDecisionRoutingSettings();
+  const settings = await getDecisionRoutingSettings();
   // minProbability is part of the key: a pick cached under one threshold must
   // not answer a request judged under another (a low_confidence Balanced held
   // for the TTL would silently undo a threshold lowering — the whole point of
@@ -248,8 +248,8 @@ export function routingStrategyHeader(pick: DecisionPick): string {
  *  - `ready`: one of those has a usable key (else every request is Balanced).
  *  - `hasModels`: there is at least one such model to add a key for.
  *  - `keyPlatforms`: providers whose key would make it ready, in priority order. */
-export function getDecisionRoutingStatus() {
-  const settings = getDecisionRoutingSettings();
+export async function getDecisionRoutingStatus() {
+  const settings = await getDecisionRoutingSettings();
   const candidates = listDecisionModels()
     .filter(m => m.enabled && m.platform !== 'nyckel' && !isClairic(m.modelId))
     .filter(m => settings.model === 'auto' ? !AUTO_SKIP_PLATFORMS.has(m.platform) : m.modelId === settings.model)

@@ -5,17 +5,14 @@
 
 import type { Db } from '../types.js';
 
-export function up(db: Db): void {
-  db.exec(`
-    -- your SQL here
-  `);
+export async function up(_db: Db): Promise<void> {
+  // your MongoDB operations here
+  return;
 }
 
-export function down(db: Db): void {
+export async function down(_db: Db): Promise<void> {
   // If reversible:
-  db.exec(`
-    -- inverse SQL here
-  `);
+  return;
 
   // If irreversible:
   // throw new Error('irreversible migration: <reason>');

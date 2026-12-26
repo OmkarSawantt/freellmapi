@@ -1,32 +1,16 @@
 import type { Db } from '../types.js';
 
-export function up(db: Db): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS catalog_model_tombstones (
-      kind TEXT NOT NULL DEFAULT 'chat',
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (kind, platform, model_id)
-    );
+import type { Db } from '../types.js';
 
-    CREATE TABLE IF NOT EXISTS model_overrides (
-      platform TEXT NOT NULL,
-      model_id TEXT NOT NULL,
-      overrides_json TEXT NOT NULL DEFAULT '{}',
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (platform, model_id)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_catalog_model_tombstones_platform_model
-      ON catalog_model_tombstones(platform, model_id);
-  `);
+export async function up(_db: Db): Promise<void> {
+  // Legacy SQLite migration; no-op against MongoDB (collections are created
+  // lazily by the driver). Data was already migrated when this ran on SQLite.
+  return;
 }
 
-export function down(db: Db): void {
-  db.exec(`
-    DROP INDEX IF EXISTS idx_catalog_model_tombstones_platform_model;
-    DROP TABLE IF EXISTS model_overrides;
-    DROP TABLE IF EXISTS catalog_model_tombstones;
-  `);
+export async function down(_db: Db): Promise<void> {
+  // Not reversible against MongoDB; the equivalent down was a no-op on SQLite
+  // once rows were backfilled. Keep as a no-op here.
+  return;
 }
+

@@ -786,7 +786,7 @@ async function cloudinaryImage(model: string, key: string | null, p: ImageParams
   }
   if (!cpuCanRunSharp()) throw new MediaError('Cloudinary requires a compatible image decoder', 502);
   const sharp = (await import('sharp')).default;
-  if (!reserveMonthlyCalls('cloudinary', auth.cloud, units)) throw new MediaError('Cloudinary local monthly allowance exhausted', 429);
+  if (!(await reserveMonthlyCalls('cloudinary', auth.cloud, units))) throw new MediaError('Cloudinary local monthly allowance exhausted', 429);
   const response = await mediaFetch('https://api.cloudinary.com/v2/generate/' + auth.cloud + '/text_to_image', 'cloudinary', 'image', {
     method: 'POST', redirect: 'error',
     headers: { Authorization: 'Basic ' + auth.basic, 'Content-Type': 'application/json' },

@@ -1119,8 +1119,8 @@ async function handleDecision(req: Request, res: Response): Promise<void> {
   }
 }
 
-proxyRouter.get('/text/models', (req, res) => {
-  if (requireInferenceAuth(req, res)) res.json({object:'list', data:listSpecialists()});
+proxyRouter.get('/text/models', async (req, res) => {
+  if (requireInferenceAuth(req, res)) res.json({object:'list', data:await listSpecialists()});
 });
 for (const [path, task] of [['translate','translation'], ['summarize','summarization']] as const) {
   proxyRouter.post('/text/'+path, async (req, res) => {

@@ -22,7 +22,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const db = connectDb();
+  const db = await connectDb();
 
   switch (command) {
     case 'up':
@@ -35,7 +35,7 @@ async function main(): Promise<void> {
       await runFresh(db);
       return;
     case 'status':
-      printStatus(db);
+      await printStatus(db);
       return;
     default:
       console.error('Usage: tsx src/db/migrate/cli.ts <up|down|fresh|status|create>');
@@ -49,12 +49,12 @@ async function runFresh(db: Db): Promise<void> {
     process.exit(1);
   }
 
-  dropAllUserTables(db);
+  await dropAllUserCollections(db);
   await runMigrations(db, 'up');
 }
 
-function printStatus(db: Db): void {
-  const statuses = getMigrationStatuses(db);
+async function printStatus(db: Db): Promise<void> {
+  const statuses = await getMigrationStatuses(db);
   console.table(statuses.map(status => ({
     filename: status.filename,
     status: status.status,
@@ -183,30 +183,13 @@ function toMigrationBindingName(filename: string): string {
   return `migration${filename.replace(/\.ts$/, '').replace(/[^a-zA-Z0-9_]/g, '_')}`;
 }
 
-function dropAllUserTables(db: Db): void {
-  const tables = db.prepare(`
-    SELECT name
-      FROM sqlite_master
-     WHERE type = 'table'
-       AND name NOT LIKE 'sqlite_%'
-     ORDER BY name ASC
-  `).all() as { name: string }[];
-
-  db.pragma('foreign_keys = OFF');
-  try {
-    const dropTables = db.transaction(() => {
-      for (const { name } of tables) {
-        db.exec(`DROP TABLE IF EXISTS ${quoteIdentifier(name)}`);
-      }
-    });
-    dropTables();
-  } finally {
-    db.pragma('foreign_keys = ON');
+async function dropAllUserCollections(db: Db): Promise<void> {
+  const collections = await db.listCollections().toArray();
+  for (const { name } of collections) {
+    if (!name.startsWith('system.')) {
+      await db.collection(name).drop();
+    }
   }
-}
-
-function quoteIdentifier(identifier: string): string {
-  return `"${identifier.replaceAll('"', '""')}"`;
 }
 
 function toPosixPath(value: string): string {

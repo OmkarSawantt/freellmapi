@@ -1,24 +1,16 @@
 import type { Db } from '../types.js';
 
-/** Metadata index for the data-backup feature. Backup payloads live on disk
- *  next to the database; this table is the paginated index. `filepath` records
- *  the absolute location so download and restore survive a later change to the
- *  configured backup directory. */
-export function up(db: Db): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS backups (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      filename TEXT NOT NULL,
-      filepath TEXT,
-      filesize INTEGER NOT NULL,
-      is_full INTEGER NOT NULL DEFAULT 1,
-      source TEXT NOT NULL DEFAULT 'manual',
-      created_at TEXT NOT NULL,
-      tables_json TEXT NOT NULL DEFAULT '[]'
-    )
-  `);
+import type { Db } from '../types.js';
+
+export async function up(_db: Db): Promise<void> {
+  // Legacy SQLite migration; no-op against MongoDB (collections are created
+  // lazily by the driver). Data was already migrated when this ran on SQLite.
+  return;
 }
 
-export function down(db: Db): void {
-  db.exec('DROP TABLE IF EXISTS backups');
+export async function down(_db: Db): Promise<void> {
+  // Not reversible against MongoDB; the equivalent down was a no-op on SQLite
+  // once rows were backfilled. Keep as a no-op here.
+  return;
 }
+

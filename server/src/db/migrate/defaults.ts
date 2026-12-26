@@ -65,8 +65,8 @@ import * as playgroundAttachments from '../migrations/20261211_000001_playground
 import * as tombstoneCatalogAck from '../migrations/20261216_000001_tombstone_catalog_ack.js';
 
 export interface MigrationModule {
-  up(db: Db): void;
-  down(db: Db): void;
+  up(db: Db): Promise<void>;
+  down(db: Db): Promise<void>;
 }
 
 export interface DefaultMigration {

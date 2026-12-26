@@ -19,11 +19,6 @@ export interface MigrationStatus {
   appliedAt: string | null;
 }
 
-interface AppliedMigrationRow {
-  filename: string;
-  applied_at: string;
-}
-
 interface MigrationRecord {
   filename: string;
   module?: MigrationModule;
@@ -32,20 +27,12 @@ interface MigrationRecord {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MIGRATIONS_DIR = path.resolve(__dirname, '../migrations');
 
-const CREATE_MIGRATIONS_TABLE_SQL = `
-  CREATE TABLE IF NOT EXISTS migrations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    filename TEXT NOT NULL UNIQUE,
-    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-  )
-`;
-
 export async function runMigrations(
   db: Db,
   direction: MigrationDirection = 'up',
   options: MigrationRunnerOptions = {},
 ): Promise<void> {
-  initializeMigrationTracking(db);
+  await initializeMigrationTracking(db);
   const records = getMigrationRecords(options);
 
   if (direction === 'up') {
@@ -65,29 +52,15 @@ export function runMigrationsSync(
   db: Db,
   direction: MigrationDirection = 'up',
 ): void {
-  initializeMigrationTracking(db);
-  const records = getDefaultMigrationRecords();
-
-  if (direction === 'up') {
-    runPendingMigrationsSync(db, records);
-    return;
-  }
-
-  if (direction === 'down') {
-    runLatestDownMigrationSync(db, records);
-    return;
-  }
-
-  throw new Error(`Unknown migration direction: ${direction}`);
+  throw new Error('Synchronous migrations are not supported with MongoDB');
 }
 
-export function getMigrationStatuses(
+export async function getMigrationStatuses(
   db: Db,
   options: MigrationRunnerOptions = {},
-): MigrationStatus[] {
-  initializeMigrationTracking(db);
-
-  const applied = getAppliedMigrations(db);
+): Promise<MigrationStatus[]> {
+  await initializeMigrationTracking(db);
+  const applied = await getAppliedMigrations(db);
   return getMigrationRecords(options).map(record => ({
     filename: record.filename,
     status: applied.has(record.filename) ? 'applied' : 'pending',
@@ -95,12 +68,12 @@ export function getMigrationStatuses(
   }));
 }
 
-function initializeMigrationTracking(db: Db): void {
-  ensureMigrationsTable(db);
+async function initializeMigrationTracking(db: Db): Promise<void> {
+  await ensureMigrationsCollection(db);
 }
 
-function ensureMigrationsTable(db: Db): void {
-  db.exec(CREATE_MIGRATIONS_TABLE_SQL);
+async function ensureMigrationsCollection(db: Db): Promise<void> {
+  // MongoDB creates collections lazily on first insert; nothing to pre-create.
 }
 
 async function runPendingMigrations(
@@ -108,18 +81,17 @@ async function runPendingMigrations(
   records: readonly MigrationRecord[],
   options: MigrationRunnerOptions,
 ): Promise<void> {
-  const applied = getAppliedMigrations(db);
+  const applied = await getAppliedMigrations(db);
 
   for (const record of records) {
     if (applied.has(record.filename)) continue;
 
     const migration = await loadMigrationModule(record, options);
-    const applyMigration = db.transaction(() => {
-      migration.up(db);
-      db.prepare('INSERT INTO migrations (filename) VALUES (?)').run(record.filename);
+    await migration.up(db);
+    await db.collection('migrations').insertOne({
+      filename: record.filename,
+      appliedAt: new Date(),
     });
-
-    applyMigration();
     applied.set(record.filename, new Date().toISOString());
   }
 }
@@ -129,12 +101,10 @@ async function runLatestDownMigration(
   records: readonly MigrationRecord[],
   options: MigrationRunnerOptions,
 ): Promise<void> {
-  const row = db.prepare(`
-    SELECT filename
-      FROM migrations
-     ORDER BY id DESC
-     LIMIT 1
-  `).get() as { filename: string } | undefined;
+  const row = (await db.collection('migrations').findOne(
+    {},
+    { sort: { appliedAt: -1 } },
+  )) as { filename: string } | undefined;
 
   if (!row) return;
 
@@ -142,66 +112,16 @@ async function runLatestDownMigration(
   if (!record) throw new Error(`Migration file not found: ${row.filename}`);
 
   const migration = await loadMigrationModule(record, options);
-  const revertMigration = db.transaction(() => {
-    migration.down(db);
-    db.prepare('DELETE FROM migrations WHERE filename = ?').run(row.filename);
-  });
-
-  revertMigration();
+  await migration.down(db);
+  await db.collection('migrations').deleteOne({ filename: row.filename });
 }
 
-function runPendingMigrationsSync(
-  db: Db,
-  records: readonly MigrationRecord[],
-): void {
-  const applied = getAppliedMigrations(db);
-
-  for (const record of records) {
-    if (applied.has(record.filename)) continue;
-    if (!record.module) throw new Error(`Migration ${record.filename} cannot run synchronously`);
-
-    const applyMigration = db.transaction(() => {
-      record.module!.up(db);
-      db.prepare('INSERT INTO migrations (filename) VALUES (?)').run(record.filename);
-    });
-
-    applyMigration();
-    applied.set(record.filename, new Date().toISOString());
-  }
-}
-
-function runLatestDownMigrationSync(
-  db: Db,
-  records: readonly MigrationRecord[],
-): void {
-  const row = db.prepare(`
-    SELECT filename
-      FROM migrations
-     ORDER BY id DESC
-     LIMIT 1
-  `).get() as { filename: string } | undefined;
-
-  if (!row) return;
-
-  const record = records.find(record => record.filename === row.filename);
-  if (!record?.module) throw new Error(`Migration ${row.filename} cannot run synchronously`);
-
-  const revertMigration = db.transaction(() => {
-    record.module!.down(db);
-    db.prepare('DELETE FROM migrations WHERE filename = ?').run(row.filename);
-  });
-
-  revertMigration();
-}
-
-function getAppliedMigrations(db: Db): Map<string, string> {
-  const rows = db.prepare(`
-    SELECT filename, applied_at
-      FROM migrations
-     ORDER BY filename ASC
-  `).all() as AppliedMigrationRow[];
-
-  return new Map(rows.map(row => [row.filename, row.applied_at]));
+async function getAppliedMigrations(db: Db): Promise<Map<string, string>> {
+  const rows = (await db.collection('migrations')
+    .find()
+    .sort({ filename: 1 })
+    .toArray()) as { filename: string; appliedAt: string }[];
+  return new Map(rows.map(row => [row.filename, row.appliedAt]));
 }
 
 function getMigrationRecords(options: MigrationRunnerOptions): MigrationRecord[] {

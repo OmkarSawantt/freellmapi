@@ -1,4 +1,4 @@
-import { MongoClient, Db as MongoDb } from 'mongodb';
+import { MongoClient, Db as MongoDb, Collection, type Document } from 'mongodb';
 import { initEncryptionKey, isEncryptionKeyInitialized, probeStoredSecrets } from '../lib/crypto.js';
 import type { Db } from './types.js';
 
@@ -11,7 +11,7 @@ export async function connectDb(uri: string): Promise<Db> {
   const mongoDb = mongoClient.db();
 
   db = {
-    collection: (name: string) => mongoDb.collection(name),
+    collection: <T extends Document>(name: string) => mongoDb.collection(name) as unknown as Collection<T>,
     mongoDb,
     close: async () => {
       await mongoClient.close();
@@ -41,15 +41,17 @@ export async function initDb(uri: string): Promise<Db> {
   return db;
 }
 
+interface Setting { _id: string; value: string }
+
 export async function getSetting(key: string): Promise<string | undefined> {
   const db = getDb();
-  const setting = await db.collection('settings').findOne({ _id: key });
-  return setting?.value as string | undefined;
+  const setting = await db.collection<Setting>('settings').findOne({ _id: key });
+  return setting?.value;
 }
 
 export async function setSetting(key: string, value: string): Promise<void> {
   const db = getDb();
-  await db.collection('settings').updateOne(
+  await db.collection<Setting>('settings').updateOne(
     { _id: key },
     { $set: { value } },
     { upsert: true }
@@ -58,14 +60,14 @@ export async function setSetting(key: string, value: string): Promise<void> {
 
 export async function getUnifiedApiKey(): Promise<string> {
   const db = getDb();
-  const setting = await db.collection('settings').findOne({ _id: 'unified_api_key' });
+  const setting = await db.collection<Setting>('settings').findOne({ _id: 'unified_api_key' });
   return setting?.value as string;
 }
 
 export async function regenerateUnifiedKey(): Promise<string> {
   const db = getDb();
   const key = `freellmapi-${require('crypto').randomBytes(24).toString('hex')}`;
-  await db.collection('settings').updateOne(
+  await db.collection<Setting>('settings').updateOne(
     { _id: 'unified_api_key' },
     { $set: { value: key } },
     { upsert: true }

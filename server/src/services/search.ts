@@ -141,8 +141,8 @@ function engineKey(row: Pick<SearchEngineRow, 'platform' | 'model_id'>): string 
   return `${row.platform}:${row.model_id}`;
 }
 
-function readPriorityOverrides(): Record<string, number> {
-  const raw = getSetting(PRIORITY_OVERRIDES_SETTING);
+async function readPriorityOverrides(): Promise<Record<string, number>> {
+  const raw = await getSetting(PRIORITY_OVERRIDES_SETTING);
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -156,21 +156,386 @@ function readPriorityOverrides(): Record<string, number> {
   }
 }
 
-function allEngineRows(): SearchEngineRow[] {
-  return getDb()
-    .prepare(`SELECT id, platform, model_id, display_name, priority, enabled, quota_label, key_id, meta_json
-                FROM media_models WHERE modality = ? ORDER BY priority, id`)
-    .all(SEARCH_MODALITY) as SearchEngineRow[];
+async function allEngineRows(): Promise<SearchEngineRow[]> {
+  return (await getDb()
+    .collection<SearchEngineRow>('media_models')
+    .find({ modality: SEARCH_MODALITY })
+    .sort({ priority: 1, _id: 1 })
+    .toArray());
 }
 
 /** Every search engine row in effective order (local reorder over catalog
  *  priority), each carrying its effective priority. */
-function orderedEngines(): Array<SearchEngineRow & { effectivePriority: number }> {
-  const overrides = readPriorityOverrides();
-  return allEngineRows()
+async function orderedEngines(): Promise<Array<SearchEngineRow & { effectivePriority: number }>> {
+  const overrides = await readPriorityOverrides();
+  return (await allEngineRows())
     .map(row => ({ ...row, effectivePriority: overrides[engineKey(row)] ?? row.priority }))
     .sort((a, b) => a.effectivePriority - b.effectivePriority || a.id - b.id);
 }
+
+// ── Adapters ────────────────────────────────────────────────────────────────
+
+interface AdapterResult {
+  answer?: string;
+  results: SearchHit[];
+}
+
+type Adapter = (cred: ReservedProviderCredential, query: string, opts: SearchOptions, maxResults: number) => Promise<AdapterResult>;
+
+async function upstreamResponse(url: string, platform: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
+  const timeoutSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const res = await proxyFetch(
+    url,
+    { ...init, signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal },
+    platform,
+    'search',
+    FETCH_TIMEOUT_MS,
+  );
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    // Header first, then a back-off stated inside the body (RetryInfo or
+    // prose), mirroring buildUpstreamError in providers/base.ts.
+    let stated: number | undefined;
+    try {
+      stated = parseStatedRetryMs(JSON.parse(body));
+    } catch {
+      stated = parseStatedRetryMs(body);
+    }
+    throw new SearchError(
+      `${platform} ${res.status}: ${body.slice(0, 200)}`,
+      res.status,
+      undefined,
+      parseRetryAfterMs(res.headers?.get('retry-after') ?? null) ?? stated,
+    );
+  }
+  return res;
+}
+
+async function upstream(url: string, platform: string, init: RequestInit, signal?: AbortSignal): Promise<unknown> {
+  const res = await upstreamResponse(url, platform, init, signal);
+  // MCP servers may answer a POST as a one-event stream instead of plain JSON.
+  if ((res.headers?.get('content-type') ?? '').includes('text/event-stream')) {
+    return lastSseJson(await res.text());
+  }
+  return res.json();
+}
+
+/** The JSON payload of the last `data:` event in an SSE body. */
+function lastSseJson(body: string): unknown {
+  const data = body.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).filter(Boolean);
+  if (data.length === 0) throw new SearchError('upstream sent an empty event stream', 502);
+  return JSON.parse(data[data.length - 1]!);
+}
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const clip = (v: string): string => (v.length > CONTENT_CHARS ? `${v.slice(0, CONTENT_CHARS)}…` : v);
+/** Engines that do not score hits keep their own ranking: 1.0 down to ~0. */
+const rankScore = (i: number, n: number): number => Number((1 - i / Math.max(n, 1)).toFixed(3));
+
+// Some engines (Linkup) return page titles with their HTML entities intact
+// ("Quelle est la capitale de l&#039;Australie"). Decode the common ones so
+// every engine hands back plain text.
+const NAMED_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+export function decodeEntities(v: string): string {
+  if (!v.includes('&')) return v;
+  return v.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => {
+    if (e[0] === '#') {
+      const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      // Lone surrogates (0xD800–0xDFFF) are in the 0..0x10FFFF range but are
+      // not valid Unicode scalar values: fromCodePoint hands back a broken
+      // string whose half gets replaced with U+FFFD by every JSON encoder
+      // and rejected outright by strict ones. Web pages carry them as bait
+      // (obfuscated-email addresses render as &#xD800;-style entities), and
+      // this decoder runs on every hit title and snippet from every engine.
+      // Same guard as safeCodePoint in routes/update.ts, which caught this
+      // exact class in the update-check feed. Leave the entity verbatim —
+      // it is display text, not a hard parse dependency.
+      const isLoneSurrogate = code >= 0xd800 && code <= 0xdfff;
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff && !isLoneSurrogate
+        ? String.fromCodePoint(code)
+        : m;
+    }
+    return NAMED_ENTITIES[e.toLowerCase()] ?? m;
+  });
+}
+
+function keepHits(hits: Array<{ title: string; url: string; content: string; score?: number }>): SearchHit[] {
+  const valid = hits.filter(h => h.url);
+  return valid.map((h, i) => ({
+    title: decodeEntities(h.title),
+    url: h.url,
+    content: clip(decodeEntities(h.content)),
+    score: typeof h.score === 'number' && Number.isFinite(h.score) ? h.score : rankScore(i, valid.length),
+  }));
+}
+
+// Parallel's anonymous Search MCP asks for a stable conversation id on every
+// call (used for its free-tier rate limiting); one per server process.
+const PARALLEL_SESSION_ID = `freellmapi-${randomUUID()}`;
+const RATE_LIMIT_TEXT = /rate.?limit|too many requests|quota/i;
+
+/** Unwrap a JSON-RPC `tools/call` reply from Parallel's Search MCP into the
+ *  REST-shaped search response its text content carries. */
+function parallelMcpPayload(rpc: unknown): { results?: Array<Record<string, unknown>> } {
+  const r = rpc as { error?: { message?: unknown }; result?: { isError?: boolean; content?: Array<{ type?: string; text?: unknown }> } };
+  const text = (r?.result?.content ?? []).find(c => c?.type === 'text' && typeof c.text === 'string')?.text as string | undefined;
+  const failure = typeof r?.error?.message === 'string' ? r.error.message : (r?.result?.isError ? (text ?? 'tool error') : null);
+  if (failure !== null) {
+    throw new SearchError(`parallel MCP: ${failure.slice(0, 200)}`, RATE_LIMIT_TEXT.test(failure) ? 429 : 502);
+  }
+  if (!text) throw new SearchError('parallel MCP returned no text content', 502);
+  try {
+    return JSON.parse(text) as { results?: Array<Record<string, unknown>> };
+  } catch {
+    throw new SearchError('parallel MCP returned non-JSON content', 502);
+  }
+}
+
+/** Tavily's wire shape, shared by Tavily itself and custom search relays. */
+async function tavilyShaped(url: string, platform: string, cred: ReservedProviderCredential, query: string, opts: SearchOptions, maxResults: number): Promise<AdapterResult> {
+  const body: Record<string, unknown> = { query, max_results: maxResults };
+  if (opts.topic) body.topic = opts.topic;
+  if (opts.includeAnswer !== undefined) body.include_answer = opts.includeAnswer;
+  const parsed = await upstream(url, platform, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${cred.key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }, opts.signal) as { answer?: unknown; results?: Array<Record<string, unknown>> };
+  const hits = (Array.isArray(parsed?.results) ? parsed.results : []).map(r => ({
+    title: str(r.title),
+    url: str(r.url),
+    content: str(r.content),
+    score: typeof r.score === 'number' ? r.score : undefined,
+  }));
+  return { answer: typeof parsed?.answer === 'string' ? parsed.answer : undefined, results: keepHits(hits) };
+}
+
+const ADAPTERS: Record<string, Adapter> = {
+  serpsearch: async (cred, query, opts, n) => {
+    const news = opts.topic === 'news';
+    const url = new URL(`${SERPSEARCH_BASE_URL}/${news ? 'news' : 'search'}`);
+    url.searchParams.set('query', query);
+    const parsed = await upstream(url.toString(), 'serpsearch', {
+      method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${cred.key}` },
+    }, opts.signal);
+    let rows: unknown[];
+    if (news) {
+      if (!Array.isArray(parsed) || parsed.some(g => !g || !Array.isArray(g.articles))) {
+        throw new SearchError('SerpSearch returned invalid news results', 502);
+      }
+      rows = parsed.flatMap(g => g.articles);
+    } else {
+      const result = parsed as { organic_results?: unknown; error?: unknown } | null;
+      if (!result || typeof result !== 'object' || Array.isArray(result) || result.error ||
+          (result.organic_results !== undefined && !Array.isArray(result.organic_results))) {
+        throw new SearchError('SerpSearch returned invalid search results', 502);
+      }
+      // A valid SERP may omit organic_results entirely (e.g. no matches).
+      rows = (result.organic_results ?? []) as unknown[];
+    }
+    const hits = rows.filter((r): r is Record<string, unknown> => !!r && typeof r === 'object').map(r => ({
+      title: str(r.title), url: str(r.url), content: str(r.description),
+    }));
+    return { results: keepHits(hits).slice(0, n) };
+  },
+  // Brave: a bad key is a 422 carrying BRAVE_BAD_KEY_CODE (mapped to 401 so
+  // coolDown benches it), a QUOTA_LIMITED 429 is spent credit (mapped to 402),
+  // and any other 429 is its 1-second burst window.
+  brave: async (cred, query, opts, n) => {
+    const news = opts.topic === 'news';
+    const url = new URL(`${BRAVE_BASE_URL}/${news ? 'news' : 'web'}/search`);
+    url.searchParams.set('q', query);
+    url.searchParams.set('count', String(n));
+    // Brave decorates matched terms with <strong> tags by default
+    // (text_decorations=true), so titles and snippets would reach the caller
+    // wrapped in markup every other engine never emits. Ask for plain text.
+    url.searchParams.set('text_decorations', 'false');
+    let res: Response;
+    try {
+      res = await upstreamResponse(url.toString(), 'brave', {
+        method: 'GET', redirect: 'error', headers: { 'X-Subscription-Token': cred.key, Accept: 'application/json' },
+      }, opts.signal);
+    } catch (e) {
+      if (!(e instanceof SearchError)) throw e;
+      if (e.status === 422 && e.message.includes(BRAVE_BAD_KEY_CODE)) throw new SearchError(e.message, 401);
+      // A 429 for a spent monthly allowance (QUOTA_LIMITED) is the credits-
+      // spent case, not a burst: park the key like a 402 instead of retrying
+      // it every second until the month resets.
+      if (e.status === 429 && /quota/i.test(e.message)) throw new SearchError(e.message, 402);
+      // Brave sends no Retry-After; its burst window is one second.
+      if (e.status === 429) throw new SearchError(e.message, 429, undefined, e.retryAfterMs ?? 1_000);
+      throw e;
+    }
+    const parsed = await res.json() as { web?: { results?: unknown }; results?: unknown } | null;
+    // Answers, Autosuggest and Spellcheck keys return HTTP 200 whose body has
+    // only `type` and `query`. That is not an empty hit list: a Search-plan
+    // response with no hits still carries `mixed` (and news carries `results`).
+    // A plain 502 matches no cooldown branch, so the same key would be tried
+    // on every search (#2324). Bench it the way a rejected key is benched.
+    // The rate-limit header only names the plan; a Search-shaped body is still
+    // a real search, including a genuine empty one.
+    if (braveIsPlanMismatch(parsed)) {
+      const limit = bravePerSecondLimit(res.headers?.get('x-ratelimit-limit'));
+      throw new SearchError(`Brave Search: ${braveNonSearchPlanMessage(limit)}`, 401);
+    }
+    const rows = news ? parsed?.results : parsed?.web?.results;
+    const hits = (Array.isArray(rows) ? rows : []).filter((r): r is Record<string, unknown> => !!r && typeof r === 'object').map(r => ({
+      title: str(r.title), url: str(r.url), content: str(r.description),
+    }));
+    return { results: keepHits(hits).slice(0, n) };
+  },
+  tavily: (cred, query, opts, n) => tavilyShaped(`${TAVILY_BASE_URL}/search`, 'tavily', cred, query, opts, n),
+
+  custom: (cred, query, opts, n) => {
+    if (!cred.baseUrl) throw new SearchError('custom search endpoint has no base URL', 502);
+    return tavilyShaped(`${cred.baseUrl}/search`, 'custom', cred, query, opts, n);
+  },
+
+  exa: async (cred, query, opts, n) => {
+    const body: Record<string, unknown> = {
+      query,
+      numResults: n,
+      type: 'auto',
+      contents: { text: { maxCharacters: CONTENT_CHARS } },
+    };
+    if (opts.topic === 'news') body.category = 'news';
+    const parsed = await upstream(`${EXA_BASE_URL}/search`, 'exa', {
+      method: 'POST',
+      headers: { 'x-api-key': cred.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }, opts.signal) as { results?: Array<Record<string, unknown>> };
+    const hits = (Array.isArray(parsed?.results) ? parsed.results : []).map(r => ({
+      title: str(r.title),
+      url: str(r.url),
+      content: str(r.text) || str(r.summary) || (Array.isArray(r.highlights) ? r.highlights.filter(h => typeof h === 'string').join(' … ') : ''),
+    }));
+    return { results: keepHits(hits) };
+  },
+
+  firecrawl: async (cred, query, opts, n) => {
+    const source = opts.topic === 'news' ? 'news' : 'web';
+    const parsed = await upstream(`${FIRECRAWL_BASE_URL}/search`, 'firecrawl', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cred.key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, limit: n, sources: [source] }),
+    }, opts.signal) as { data?: { web?: Array<Record<string, unknown>>; news?: Array<Record<string, unknown>> } | Array<Record<string, unknown>> };
+    // v2 groups hits by source; tolerate the v1 flat array too.
+    const data = parsed?.data;
+    const rows = Array.isArray(data) ? data : (data?.[source] ?? data?.web ?? []);
+    const hits = (Array.isArray(rows) ? rows : []).map(r => ({
+      title: str(r.title),
+      url: str(r.url),
+      content: str(r.description) || str(r.snippet) || str(r.markdown),
+    }));
+    return { results: keepHits(hits) };
+  },
+
+  linkup: async (cred, query, opts, n) => {
+    const answer = opts.includeAnswer === true;
+    const parsed = await upstream(`${LINKUP_BASE_URL}/search`, 'linkup', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cred.key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ q: query, depth: 'standard', outputType: answer ? 'sourcedAnswer' : 'searchResults', maxResults: n }),
+    }, opts.signal) as { answer?: unknown; sources?: Array<Record<string, unknown>>; results?: Array<Record<string, unknown>> };
+    if (answer) {
+      const hits = (Array.isArray(parsed?.sources) ? parsed.sources : []).map(r => ({
+        title: str(r.name),
+        url: str(r.url),
+        content: str(r.snippet),
+      }));
+      return { answer: typeof parsed?.answer === 'string' ? parsed.answer : undefined, results: keepHits(hits) };
+    }
+    const hits = (Array.isArray(parsed?.results) ? parsed.results : [])
+      .filter(r => r.type === undefined || r.type === 'text')
+      .map(r => ({ title: str(r.name), url: str(r.url), content: str(r.content) }));
+    return { results: keepHits(hits) };
+  },
+
+  // Keyless: the stored `no-key` sentinel goes through the anonymous Search
+  // MCP; a real key uses the REST API. Both return the same result shape.
+  parallel: async (cred, query, opts, n) => {
+    const args = { objective: query, search_queries: [query] };
+    const parsed = isAnonymousCredential(cred.key)
+      ? parallelMcpPayload(await upstream(PARALLEL_MCP_URL, 'parallel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'web_search', arguments: { ...args, session_id: PARALLEL_SESSION_ID } },
+          }),
+        }, opts.signal))
+      : await upstream(`${PARALLEL_BASE_URL}/search`, 'parallel', {
+          method: 'POST',
+          headers: { 'x-api-key': cred.key.trim(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...args, mode: 'fast', advanced_settings: { max_results: n } }),
+        }, opts.signal) as { results?: Array<Record<string, unknown>> };
+    const hits = (Array.isArray(parsed?.results) ? parsed.results : []).slice(0, n).map(r => ({
+      title: str(r.title) || str(r.url),
+      url: str(r.url),
+      content: Array.isArray(r.excerpts) ? r.excerpts.filter(e => typeof e === 'string').join(' … ') : '',
+    }));
+    return { results: keepHits(hits) };
+  },
+
+  // Keyless: the stored `no-key` sentinel calls the public endpoint, which
+  // only needs the app title; a real key calls the keyed endpoint. Both return
+  // the same result shape, with the page text in `snippet`.
+  keenable: async (cred, query, opts, n) => {
+    const anonymous = isAnonymousCredential(cred.key);
+    const parsed = await upstream(`${KEENABLE_BASE_URL}/search${anonymous ? '/public' : ''}`, 'keenable', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Keenable-Title': KEENABLE_APP_TITLE,
+        ...(anonymous ? {} : { 'X-API-Key': cred.key.trim() }),
+      },
+      body: JSON.stringify({ query, max_results: n }),
+    }, opts.signal) as { results?: Array<Record<string, unknown>> };
+    const hits = (Array.isArray(parsed?.results) ? parsed.results : []).slice(0, n).map(r => ({
+      title: str(r.title) || str(r.url),
+      url: str(r.url),
+      content: str(r.snippet) || str(r.description),
+    }));
+    return { results: keepHits(hits) };
+  },
+
+  // Outcrawl ranks hits itself and sends no score, so keepHits scores them by
+  // position. It has no news vertical; a news search runs as a web search.
+  outcrawl: async (cred, query, opts, n) => {
+    const parsed = await upstream(`${OUTCRAWL_BASE_URL}/search`, 'outcrawl', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cred.key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, limit: n }),
+    }, opts.signal) as { hits?: Array<Record<string, unknown>> };
+    const hits = (Array.isArray(parsed?.hits) ? parsed.hits : []).slice(0, n).map(r => ({
+      title: str(r.title) || str(r.url),
+      url: str(r.url),
+      content: str(r.snippet),
+    }));
+    return { results: keepHits(hits) };
+  },
+
+  // TinyFish returns hits in rank order with no score and takes no result
+  // count, so the list is cut to n here. It has a real news vertical.
+  tinyfish: async (cred, query, opts, n) => {
+    const url = new URL(TINYFISH_SEARCH_URL);
+    url.searchParams.set('query', query);
+    url.searchParams.set('domain_type', opts.topic === 'news' ? 'news' : 'web');
+    const parsed = await upstream(url.toString(), 'tinyfish', {
+      method: 'GET',
+      headers: { 'X-API-Key': cred.key.trim(), Accept: 'application/json' },
+    }, opts.signal) as { results?: Array<Record<string, unknown>> };
+    const hits = (Array.isArray(parsed?.results) ? parsed.results : []).slice(0, n).map(r => ({
+      title: str(r.title) || str(r.url),
+      url: str(r.url),
+      content: str(r.snippet),
+    }));
+    return { results: keepHits(hits) };
+  },
+};
+
 
 // ── Adapters ────────────────────────────────────────────────────────────────
 
@@ -541,12 +906,20 @@ export const SEARCH_ENGINE_PLATFORMS = new Set(Object.keys(ADAPTERS).filter(p =>
 
 // ── Routing ─────────────────────────────────────────────────────────────────
 
-function logSearch(row: SearchEngineRow, keyId: number | null, status: 'ok' | 'error', latencyMs: number, resultCount: number, clientAgent: string | null, error: string | null, estimatedTokens: number): void {
+async function logSearch(row: SearchEngineRow, keyId: number | null, status: 'ok' | 'error', latencyMs: number, resultCount: number, clientAgent: string | null, error: string | null, estimatedTokens: number): Promise<void> {
+  const db = getDb();
   try {
-    getDb()
-      .prepare(`INSERT INTO search_requests (engine_id, platform, key_id, status, latency_ms, result_count, client_agent, error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(row.model_id, row.platform, keyId, status, latencyMs, resultCount, clientAgent, error);
+    await db.collection('search_requests').insertOne({
+      engine_id: row.model_id,
+      platform: row.platform,
+      key_id: keyId,
+      status,
+      latency_ms: latencyMs,
+      result_count: resultCount,
+      client_agent: clientAgent,
+      error,
+      created_at: new Date()
+    });
   } catch (e) {
     console.error('Failed to log search request:', e);
   }
@@ -558,10 +931,21 @@ function logSearch(row: SearchEngineRow, keyId: number | null, status: 'ok' | 'e
   // precedent; the dashboard's Search page keeps reading search_requests.
   try {
     const client = getClientContext();
-    getDb().prepare(`
-      INSERT INTO requests (platform, model_id, key_id, status, input_tokens, output_tokens, latency_ms, error, request_type, client_ip, client_user_agent, client_agent)
-      VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'search', ?, ?, ?)
-    `).run(row.platform, row.model_id, keyId, status === 'ok' ? 'success' : 'error', estimatedTokens, latencyMs, error, client.ip, client.userAgent, client.agent ?? clientAgent);
+    await db.collection('requests').insertOne({
+      platform: row.platform,
+      model_id: row.model_id,
+      key_id: keyId,
+      status: status === 'ok' ? 'success' : 'error',
+      input_tokens: estimatedTokens,
+      output_tokens: 0,
+      latency_ms: latencyMs,
+      error,
+      request_type: 'search',
+      client_ip: client.ip,
+      client_user_agent: client.userAgent,
+      client_agent: client.agent ?? clientAgent,
+      created_at: new Date()
+    });
     // Soft budget alert (#1158 follow-on): the ledger trigger fired with this
     // row, so compare the caps once. No-op for uncapped keys.
     if (status === 'ok' && keyId != null) noteBudgetAlerts(keyId);
@@ -589,18 +973,18 @@ function coolDown(row: SearchEngineRow, keyId: number, e: SearchError): void {
 
 /** True when at least one enabled engine has a usable key, i.e. a search can
  *  be attempted. The agents' web_search integration keys off this. */
-export function searchAvailable(): boolean {
+export async function searchAvailable(): Promise<boolean> {
   const db = getDb();
-  for (const row of orderedEngines()) {
+  for (const row of await orderedEngines()) {
     if (row.enabled !== 1) continue;
     if (row.platform === 'custom') {
       if (row.key_id == null) continue;
-      const k = db.prepare("SELECT 1 FROM api_keys WHERE id = ? AND enabled = 1 AND status IN ('healthy', 'unknown')").get(row.key_id);
+      const k = await db.collection('api_keys').findOne({ id: row.key_id, enabled: 1, status: { $in: ['healthy', 'unknown'] } });
       if (k) return true;
       continue;
     }
     if (!ADAPTERS[row.platform]) continue;
-    const k = db.prepare("SELECT 1 FROM api_keys WHERE platform = ? AND enabled = 1 AND status IN ('healthy', 'unknown') LIMIT 1").get(row.platform);
+    const k = await db.collection('api_keys').findOne({ platform: row.platform, enabled: 1, status: { $in: ['healthy', 'unknown'] } });
     if (k) return true;
   }
   return false;
@@ -639,11 +1023,11 @@ export interface SearchStatus {
 
 /** Search readiness from local state only: catalog rows, saved keys and
  *  cooldowns. Runs no search and spends no quota. */
-export function searchStatus(): SearchStatus {
+export async function searchStatus(): Promise<SearchStatus> {
   const db = getDb();
-  const keys = db.prepare('SELECT id, platform, status FROM api_keys WHERE enabled = 1').all() as
-    { id: number; platform: string; status: string }[];
-  const rows = orderedEngines().filter(r => ADAPTERS[r.platform]);
+  const keys = await db.collection('api_keys').find({ enabled: 1 }).toArray() as
+    unknown as { id: number; platform: string; status: string }[];
+  const rows = (await orderedEngines()).filter(r => ADAPTERS[r.platform]);
   const engines = rows.map(row => {
     const own = row.platform === 'custom' ? keys.filter(k => k.id === row.key_id) : keys.filter(k => k.platform === row.platform);
     const usable = own.filter(k => k.status === 'healthy' || k.status === 'unknown');
@@ -654,7 +1038,7 @@ export function searchStatus(): SearchStatus {
       : 'ready';
     return { engine: row.model_id, platform: row.platform, state };
   });
-  const inCatalog = new Set(allEngineRows().map(r => r.platform));
+  const inCatalog = new Set((await allEngineRows()).map(r => r.platform));
   const missing = [...new Set(keys.map(k => k.platform))]
     .filter(p => isSearchPlatform(p) && !inCatalog.has(p))
     .sort((a, b) => Object.keys(SEARCH_PLATFORM_INFO).indexOf(a) - Object.keys(SEARCH_PLATFORM_INFO).indexOf(b));
@@ -669,7 +1053,7 @@ const listOf = (names: string[], joiner: 'and' | 'or'): string =>
 
 /** The "nothing to search with" message, built from what is installed: it
  *  names only engines this catalog has, and says why a saved key cannot run. */
-export function noSearchMessage(s: SearchStatus = searchStatus()): string {
+export async function noSearchMessage(s: SearchStatus = await searchStatus()): Promise<string> {
   const parts: string[] = [];
   if (s.missing_from_catalog.length > 0) {
     const names = s.missing_from_catalog.map(platformName);
@@ -692,8 +1076,8 @@ export function noSearchMessage(s: SearchStatus = searchStatus()): string {
   return `No search engine is ready. ${parts.join(' ')}`.trim();
 }
 
-function searchChain(engine: string | undefined, engineRowId?: number): SearchEngineRow[] {
-  const enabled = orderedEngines().filter(r => r.enabled === 1 && ADAPTERS[r.platform]);
+async function searchChain(engine: string | undefined, engineRowId?: number): Promise<SearchEngineRow[]> {
+  const enabled = (await orderedEngines()).filter(r => r.enabled === 1 && ADAPTERS[r.platform]);
   if (engineRowId !== undefined) {
     const row = enabled.find(r => r.id === engineRowId);
     if (!row) throw new SearchError('Search engine is unavailable or disabled', 400);
@@ -704,7 +1088,7 @@ function searchChain(engine: string | undefined, engineRowId?: number): SearchEn
   if (!engine || engine === 'auto') return chain;
   const pinned = chain.filter(r => r.model_id === engine);
   if (pinned.length === 0) {
-    const known = orderedEngines().some(r => r.model_id === engine);
+    const known = (await orderedEngines()).some(r => r.model_id === engine);
     throw new SearchError(
       known
         ? `Search engine '${engine}' is turned off. Turn it on from Models → Search, or use 'auto'.`
@@ -716,7 +1100,7 @@ function searchChain(engine: string | undefined, engineRowId?: number): SearchEn
 }
 
 export async function runSearch(query: string, opts: SearchOptions = {}): Promise<SearchResponse> {
-  const chain = searchChain(opts.engine, opts.engineRowId);
+  const chain = await searchChain(opts.engine, opts.engineRowId);
   const maxResults = Math.min(Math.max(1, Math.floor(opts.maxResults ?? DEFAULT_RESULTS)), MAX_RESULTS);
   const clientAgent = opts.clientAgent !== undefined ? opts.clientAgent : getClientContext().agent;
   // Rough token estimate for the ledger row (~4 chars/token), the same
@@ -783,14 +1167,14 @@ export async function runSearch(query: string, opts: SearchOptions = {}): Promis
   if (attempted === 0 && !lastError) {
     // Keys exist but every one is benched (rate limited, out of credits or
     // rejected recently): a retryable condition, not a setup problem.
-    if (searchAvailable()) {
+    if (await searchAvailable()) {
       throw new SearchError(
         'Every search key is cooling down (rate limited or out of credits). Try again later or add another search key.',
         429,
         'search_keys_cooling_down',
       );
     }
-    throw new SearchError(noSearchMessage(), 503, 'no_search_keys');
+    throw new SearchError(await noSearchMessage(), 503, 'no_search_keys');
   }
   // Only statuses the caller can act on pass through (see media chainError):
   // an upstream 401 means OUR provider key failed, not the caller's.
@@ -834,22 +1218,32 @@ export interface SearchEngineView {
 
 const FREE_LAG_MS = 30 * 24 * 60 * 60 * 1000;
 
-export function listSearchEngines(): SearchEngineView[] {
+export async function listSearchEngines(): Promise<SearchEngineView[]> {
   const db = getDb();
-  const keyRows = db.prepare(`
-    SELECT id, platform, enabled, status FROM api_keys
-     WHERE platform = 'custom' OR platform IN (${[...SEARCH_ENGINE_PLATFORMS].map(() => '?').join(', ')})
-  `).all(...SEARCH_ENGINE_PLATFORMS) as { id: number; platform: string; enabled: number; status: string }[];
+  const searchPlatforms = [...SEARCH_ENGINE_PLATFORMS];
+  const keyRows = await db.collection('api_keys').find({
+    $or: [
+      { platform: 'custom' },
+      { platform: { $in: searchPlatforms } }
+    ]
+  }).toArray() as unknown as { id: number; platform: string; enabled: number; status: string }[];
+
   const healthy = (k: { enabled: number; status: string }) => k.enabled === 1 && (k.status === 'healthy' || k.status === 'unknown');
+
+  const startOfMonth = new Date();
+  startOfMonth.setDate(1);
+  startOfMonth.setHours(0, 0, 0, 0);
+
+  const monthRequests = await db.collection('search_requests').aggregate([
+    { $match: { status: 'ok', created_at: { $gte: startOfMonth } } },
+    { $group: { _id: { platform: '$platform', engine_id: '$engine_id' }, n: { $sum: 1 } } }
+  ]).toArray();
+
   const monthCounts = new Map(
-    (db.prepare(`
-      SELECT platform, engine_id, COUNT(*) AS n FROM search_requests
-       WHERE status = 'ok' AND created_at >= datetime('now', 'start of month')
-       GROUP BY platform, engine_id
-    `).all() as { platform: string; engine_id: string; n: number }[]).map(r => [`${r.platform}:${r.engine_id}`, r.n]),
+    monthRequests.map(r => [`${r._id.platform}:${r._id.engine_id}`, r.n])
   );
 
-  return orderedEngines().map(row => {
+  return (await orderedEngines()).map(row => {
     const meta = parseSearchMeta(row.meta_json);
     const keys = row.platform === 'custom'
       ? keyRows.filter(k => k.id === row.key_id)
@@ -879,13 +1273,13 @@ export function listSearchEngines(): SearchEngineView[] {
 /** Turn an engine on/off and/or move it to `priority` (0 = first/default).
  *  A move renumbers every engine 0..n-1 in the new order and stores that as
  *  the local order. Returns false when the id is not a search engine. */
-export function updateSearchEngine(id: number, patch: { enabled?: boolean; priority?: number }): boolean {
+export async function updateSearchEngine(id: number, patch: { enabled?: boolean; priority?: number }): Promise<boolean> {
   const db = getDb();
-  const ordered = orderedEngines();
+  const ordered = await orderedEngines();
   const target = ordered.find(r => r.id === id);
   if (!target) return false;
   if (patch.enabled !== undefined) {
-    db.prepare('UPDATE media_models SET enabled = ? WHERE id = ?').run(patch.enabled ? 1 : 0, id);
+    await db.collection('media_models').updateOne({ id }, { $set: { enabled: patch.enabled ? 1 : 0 } });
   }
   if (patch.priority !== undefined) {
     const rest = ordered.filter(r => r.id !== id);
@@ -893,7 +1287,7 @@ export function updateSearchEngine(id: number, patch: { enabled?: boolean; prior
     rest.splice(index, 0, target);
     const overrides: Record<string, number> = {};
     rest.forEach((r, i) => { overrides[engineKey(r)] = i; });
-    setSetting(PRIORITY_OVERRIDES_SETTING, JSON.stringify(overrides));
+    await setSetting(PRIORITY_OVERRIDES_SETTING, JSON.stringify(overrides));
   }
   return true;
 }
@@ -911,45 +1305,76 @@ export interface SearchAnalytics {
   series: Array<{ date: string; engineId: string; count: number }>;
 }
 
-function rangeSince(range: SearchAnalyticsRange): string | null {
+function rangeSince(range: SearchAnalyticsRange): Date | null {
   const days = { '24h': 1, '7d': 7, '30d': 30, '90d': 90 } as const;
   if (range === 'all') return null;
   const ms = Date.now() - days[range] * 24 * 60 * 60 * 1000;
-  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+  return new Date(ms);
 }
 
 /** Searches over a range: totals count successful searches; successRate and
  *  latency are over every attempt (a failed attempt that failed over is
  *  still a cost the operator wants to see). */
-export function searchAnalytics(range: SearchAnalyticsRange): SearchAnalytics {
+export async function searchAnalytics(range: SearchAnalyticsRange): Promise<SearchAnalytics> {
   const db = getDb();
   const since = rangeSince(range);
-  const where = since ? 'WHERE created_at >= ?' : '';
-  const args = since ? [since] : [];
+  const matchFilter: Record<string, unknown> = since ? { created_at: { $gte: since } } : {};
 
-  const totals = db.prepare(`
-    SELECT COUNT(*) AS attempts,
-           COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok,
-           COALESCE(AVG(latency_ms), 0) AS avg_latency
-      FROM search_requests ${where}
-  `).get(...args) as { attempts: number; ok: number; avg_latency: number };
-  const today = (db.prepare(`
-    SELECT COUNT(*) AS n FROM search_requests WHERE status = 'ok' AND created_at >= datetime('now', 'start of day')
-  `).get() as { n: number }).n;
+  const agg = await db.collection('search_requests').aggregate([
+    { $match: matchFilter },
+    {
+      $group: {
+        _id: null,
+        attempts: { $sum: 1 },
+        ok: { $sum: { $cond: [{ $eq: ['$status', 'ok'] }, 1, 0] } },
+        avg_latency: { $avg: '$latency_ms' }
+      }
+    }
+  ]).toArray();
 
-  const names = new Map(allEngineRows().map(r => [r.model_id, r.display_name]));
-  const byEngine = (db.prepare(`
-    SELECT engine_id, COUNT(*) AS n FROM search_requests
-     ${where ? `${where} AND` : 'WHERE'} status = 'ok'
-     GROUP BY engine_id ORDER BY n DESC, engine_id
-  `).all(...args) as { engine_id: string; n: number }[])
-    .map(r => ({ engineId: r.engine_id, displayName: names.get(r.engine_id) ?? r.engine_id, count: r.n }));
-  const series = (db.prepare(`
-    SELECT date(created_at) AS day, engine_id, COUNT(*) AS n FROM search_requests
-     ${where ? `${where} AND` : 'WHERE'} status = 'ok'
-     GROUP BY day, engine_id ORDER BY day, engine_id
-  `).all(...args) as { day: string; engine_id: string; n: number }[])
-    .map(r => ({ date: r.day, engineId: r.engine_id, count: r.n }));
+  const totals = agg[0] as { attempts: number; ok: number; avg_latency: number } | undefined ?? { attempts: 0, ok: 0, avg_latency: 0 };
+
+  const startOfDay = new Date();
+  startOfDay.setHours(0, 0, 0, 0);
+
+  const today = await db.collection('search_requests').countDocuments({
+    status: 'ok',
+    created_at: { $gte: startOfDay }
+  });
+
+  const names = new Map((await allEngineRows()).map(r => [r.model_id, r.display_name]));
+
+  const byEngineAgg = await db.collection('search_requests').aggregate([
+    { $match: { ...matchFilter, status: 'ok' } },
+    { $group: { _id: '$engine_id', n: { $sum: 1 } } },
+    { $sort: { n: -1, _id: 1 } }
+  ]).toArray();
+
+  const byEngine = byEngineAgg.map(r => ({
+    engineId: r._id as string,
+    displayName: names.get(r._id as string) ?? (r._id as string),
+    count: r.n as number
+  }));
+
+  const seriesAgg = await db.collection('search_requests').aggregate([
+    { $match: { ...matchFilter, status: 'ok' } },
+    {
+      $group: {
+        _id: {
+          day: { $dateToString: { format: '%Y-%m-%d', date: '$created_at' } },
+          engine_id: '$engine_id'
+        },
+        n: { $sum: 1 }
+      }
+    },
+    { $sort: { '_id.day': 1, '_id.engine_id': 1 } }
+  ]).toArray();
+
+  const series = seriesAgg.map(r => ({
+    date: r._id.day as string,
+    engineId: r._id.engine_id as string,
+    count: r.n as number
+  }));
 
   return {
     total: totals.ok,

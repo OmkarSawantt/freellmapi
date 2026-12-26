@@ -348,7 +348,7 @@ const ADAPTERS: Record<string, Adapter> = {
       body: new URLSearchParams({ client_id, client_secret, grant_type: 'client_credentials' }).toString(),
     }, signal) as { access_token?: string };
     if (typeof token?.access_token !== 'string' || !token.access_token) throw new DecisionError('Nyckel authentication failed', 401);
-    if (!reserveMonthlyCalls('nyckel', client_id, 1)) throw new DecisionError('Nyckel local monthly allowance exhausted', 429);
+    if (!(await reserveMonthlyCalls('nyckel', client_id, 1))) throw new DecisionError('Nyckel local monthly allowance exhausted', 429);
     const result = await upstream('https://www.nyckel.com/v1/functions/' + functionId + '/invoke?capture=false', 'nyckel', {
       method: 'POST', redirect: 'error',
       headers: { Authorization: 'Bearer ' + token.access_token, 'Content-Type': 'application/json' },
