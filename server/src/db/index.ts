@@ -8,6 +8,7 @@ import { applyModelPricing } from './model-pricing.js';
 import { initEncryptionKey, isEncryptionKeyInitialized, probeStoredSecrets } from '../lib/crypto.js';
 import { restrictAllToOwner, restrictDirToOwner } from '../lib/file-permissions.js';
 import { nodeSqliteFactory } from './node-sqlite.js';
+import { tursoDb } from './turso.js';
 import type { Db, DbFactory } from './types.js';
 
 export type { Db, DbFactory } from './types.js';
@@ -73,6 +74,13 @@ export function connectDb(
     factory?: DbFactory;
   },
 ): Db {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  if (tursoUrl && dbPath === undefined && !opts?.factory) {
+    db = tursoDb(tursoUrl, process.env.TURSO_AUTH_TOKEN?.trim());
+    console.log('Database: Turso');
+    return db;
+  }
+
   const resolvedPath = dbPath ?? getDefaultDbPath();
   const isMemory = resolvedPath === ':memory:';
   const ensureDir = opts?.ensureDir ?? true;
